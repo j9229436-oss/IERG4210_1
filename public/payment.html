@@ -234,7 +234,7 @@
           updateCheckoutTotal();
         } else {
           messageDiv.className = 'voucher-message success';
-          messageDiv.textContent = `✓ Voucher applied! Discount: $${data.discount_amount.toFixed(2)}`;
+          messageDiv.textContent = `Voucher applied! Discount: $${data.discount_amount.toFixed(2)}`;
           messageDiv.style.display = 'block';
           appliedVoucher = voucherCode;
           discountAmount = data.discount_amount;

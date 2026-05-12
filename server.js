@@ -53,6 +53,7 @@ app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 app.use(cookieParser());
 app.use(express.static(path.join(__dirname, 'public'))); // Serve static files from public folder
+app.use('/uploads', express.static(path.join(__dirname, 'uploads'))); // Serve uploaded images
 
 // ==================== SESSION & CSRF MANAGEMENT ====================
 
@@ -835,7 +836,7 @@ app.delete('/api/products/:pid',
 app.post('/api/checkout',
   requireAuth,
   async (req, res) => {
-    const { items, returnUrl } = req.body;
+    const { items, returnUrl, voucherCode } = req.body;
     const userid = req.user.userid;
 
     if (!items || items.length === 0) {
@@ -872,6 +873,38 @@ app.post('/api/checkout',
         totalPrice += product.price * item.qty;
       }
 
+      // Handle voucher code if provided
+      let appliedVoucherCode = null;
+      let discountAmount = 0;
+
+      if (voucherCode) {
+        const voucher = await new Promise((resolve, reject) => {
+          db.get(
+            'SELECT code, discount_amount, quota, used_count FROM vouchers WHERE code = ?',
+            [voucherCode.toUpperCase()],
+            (err, row) => {
+              if (err) reject(err);
+              else resolve(row);
+            }
+          );
+        });
+
+        if (voucher) {
+          if (voucher.quota === 0 || voucher.used_count < voucher.quota) {
+            appliedVoucherCode = voucher.code;
+            discountAmount = voucher.discount_amount;
+            // Increment usage count
+            db.run(
+              'UPDATE vouchers SET used_count = used_count + 1 WHERE code = ?',
+              [voucher.code]
+            );
+          }
+        }
+      }
+
+      // Apply discount to total
+      totalPrice = Math.max(0, totalPrice - discountAmount);
+
       // Generate order digest
       const currency = 'usd';
       const merchantEmail = 'merchant@example.com';
@@ -885,11 +918,11 @@ app.post('/api/checkout',
 
       const orderDigest = crypto.createHash('sha256').update(digestString).digest('hex');
 
-      // Store order in database
+      // Store order in database with voucher code
       const orderId = await new Promise((resolve, reject) => {
         db.run(
-          'INSERT INTO orders (userid, order_digest, order_status, currency, total_price) VALUES (?, ?, ?, ?, ?)',
-          [userid, orderDigest, 'pending', currency, totalPrice],
+          'INSERT INTO orders (userid, order_digest, order_status, currency, total_price, voucher_code) VALUES (?, ?, ?, ?, ?, ?)',
+          [userid, orderDigest, 'pending', currency, totalPrice, appliedVoucherCode],
           function(err) {
             if (err) reject(err);
             else resolve(this.lastID);
@@ -962,49 +995,50 @@ app.post('/webhook/stripe', async (req, res) => {
 
   try {
     switch (event.type) {
-      case 'payment_intent.succeeded':
-        const paymentIntent = event.data.object;
-        const sessionQuery = await new Promise((resolve, reject) => {
-          db.get(
-            'SELECT * FROM orders WHERE stripe_session_id = ?',
-            [paymentIntent.id],
-            (err, row) => {
-              if (err) reject(err);
-              else resolve(row);
-            }
-          );
-        });
-
-        if (sessionQuery) {
-          // Update order status
+      // CORRECT EVENT: When checkout session completes (after payment)
+      case 'checkout.session.completed':
+        const session = event.data.object;
+        
+        // session.metadata has our order_id
+        const orderId = session.metadata.order_id;
+        
+        if (orderId) {
+          // Update order status to 'completed'
           db.run(
             'UPDATE orders SET order_status = ?, stripe_payment_intent_id = ?, completed_at = CURRENT_TIMESTAMP WHERE order_id = ?',
-            ['completed', paymentIntent.id, sessionQuery.order_id]
+            ['completed', session.payment_intent, orderId],
+            (err) => {
+              if (err) {
+                console.error('Error updating order:', err);
+              } else {
+                console.log('✅ Order completed:', orderId);
+              }
+            }
           );
-          console.log('Order completed:', sessionQuery.order_id);
         }
         break;
 
       case 'payment_intent.payment_failed':
         const failedIntent = event.data.object;
-        const failedSession = await new Promise((resolve, reject) => {
-          db.get(
-            'SELECT * FROM orders WHERE stripe_session_id = ?',
-            [failedIntent.id],
-            (err, row) => {
-              if (err) reject(err);
-              else resolve(row);
+        
+        // Try to find order by payment_intent
+        db.get(
+          'SELECT order_id FROM orders WHERE stripe_payment_intent_id = ?',
+          [failedIntent.id],
+          (err, row) => {
+            if (row) {
+              db.run(
+                'UPDATE orders SET order_status = ? WHERE order_id = ?',
+                ['failed', row.order_id],
+                (updateErr) => {
+                  if (!updateErr) {
+                    console.log('❌ Order failed:', row.order_id);
+                  }
+                }
+              );
             }
-          );
-        });
-
-        if (failedSession) {
-          db.run(
-            'UPDATE orders SET order_status = ? WHERE order_id = ?',
-            ['failed', failedSession.order_id]
-          );
-          console.log('Order failed:', failedSession.order_id);
-        }
+          }
+        );
         break;
     }
 
@@ -1090,6 +1124,41 @@ app.get('/api/orders/all',
   }
 );
 
+// ==================== VOUCHER ENDPOINTS ====================
+app.post('/api/vouchers/validate', (req, res) => {
+  const { code } = req.body;
+
+  if (!code || typeof code !== 'string') {
+    return res.status(400).json({ error: 'Invalid voucher code' });
+  }
+
+  db.get(
+    'SELECT code, discount_amount, quota, used_count FROM vouchers WHERE code = ?',
+    [code.toUpperCase()],
+    (err, voucher) => {
+      if (err) {
+        console.error('Database error checking voucher:', err);
+        return res.status(500).json({ error: 'Database error' });
+      }
+
+      if (!voucher) {
+        return res.status(400).json({ error: 'Voucher code not found' });
+      }
+
+      if (voucher.quota > 0 && voucher.used_count >= voucher.quota) {
+        return res.status(400).json({ error: 'Voucher code has reached maximum usage limit' });
+      }
+
+      res.json({
+        code: voucher.code,
+        discount_amount: voucher.discount_amount,
+        remaining_quota: Math.max(0, voucher.quota - voucher.used_count)
+      });
+    }
+  );
+});
+
+// ==================== LEGACY ENDPOINTS ====================
 // Legacy Stripe checkout session endpoint (keeping for compatibility)
 app.post('/create-checkout-session', (req, res) => {
   const { items, returnUrl } = req.body;
